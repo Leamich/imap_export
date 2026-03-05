@@ -5,15 +5,13 @@ from email.header import decode_header
 from email.utils import parsedate_to_datetime
 import pandas as pd
 from io import BytesIO
-from datetime import datetime, date
-import re
+from datetime import datetime
 
 st.set_page_config(page_title="IMAP → Excel", page_icon="📧", layout="wide")
 
 st.title("📧 IMAP Email Exporter")
 st.caption("Подключитесь к почте и выгрузите письма в Excel")
 
-# ── Connection ──────────────────────────────────────────────────────────────
 PRESETS = {
     "Gmail":          {"host": "imap.gmail.com",        "port": 993, "ssl": True},
     "Яндекс":         {"host": "imap.yandex.ru",        "port": 993, "ssl": True},
@@ -24,43 +22,81 @@ PRESETS = {
     "Свой сервер":    {"host": "",                      "port": 993, "ssl": True},
 }
 
-with st.sidebar:
-    st.header("🔌 Подключение")
-    preset_name = st.selectbox("Сервис", list(PRESETS.keys()))
-    preset = PRESETS[preset_name]
 
-    imap_host = st.text_input("IMAP сервер", value=preset["host"])
-    imap_port = st.number_input("Порт", value=preset["port"], step=1)
-    use_ssl   = st.checkbox("SSL", value=preset["ssl"])
-    username  = st.text_input("Email / логин")
-    password  = st.text_input("Пароль", type="password")
+def connect(host, port, ssl, user, pwd):
+    m = imaplib.IMAP4_SSL(host, port) if ssl else imaplib.IMAP4(host, port)
+    m.login(user, pwd)
+    return m
 
-    st.divider()
-    st.header("📂 Папка")
-    folder = st.text_input("Папка", value="INBOX")
 
-    st.divider()
-    st.header("📅 Фильтры")
-    date_from = st.date_input("Дата с",  value=None)
-    date_to   = st.date_input("Дата по", value=None)
-    filter_from    = st.text_input("От кого (содержит)", placeholder="boss@company.com")
-    filter_to      = st.text_input("Кому (содержит)",    placeholder="me@company.com")
-    filter_subject = st.text_input("Тема (содержит)",    placeholder="отчёт")
-    max_emails = st.number_input("Максимум писем", min_value=1, max_value=5000, value=200)
+def decode_imap_utf7(s):
+    """Decode IMAP modified UTF-7 folder names."""
+    import base64
+    res = []
+    i = 0
+    while i < len(s):
+        if s[i] == '&':
+            j = s.index('-', i + 1)
+            b64 = s[i+1:j].replace(',', '/')
+            if b64 == '':
+                res.append('&')
+            else:
+                padded = b64 + '=' * (-len(b64) % 4)
+                res.append(base64.b64decode(padded).decode('utf-16-be'))
+            i = j + 1
+        else:
+            res.append(s[i])
+            i += 1
+    return ''.join(res)
 
-    st.divider()
-    st.header("📋 Поля для экспорта")
-    col_date    = st.checkbox("Дата",        value=True)
-    col_from    = st.checkbox("От кого",     value=True)
-    col_to      = st.checkbox("Кому",        value=True)
-    col_cc      = st.checkbox("Копия (CC)",  value=False)
-    col_subject = st.checkbox("Тема",        value=True)
-    col_body    = st.checkbox("Текст письма (первые 500 симв.)", value=False)
-    col_size    = st.checkbox("Размер (байт)", value=False)
+
+def encode_imap_utf7(s):
+    """Encode folder name back to IMAP modified UTF-7."""
+    import base64
+    res = []
+    buf = []
+    for ch in s:
+        if ord(ch) in range(0x20, 0x7f) and ch != '&':
+            if buf:
+                b64 = base64.b64encode(''.join(buf).encode('utf-16-be')).decode().replace('/', ',').rstrip('=')
+                res.append(f'&{b64}-')
+                buf = []
+            res.append(ch)
+        elif ch == '&':
+            if buf:
+                b64 = base64.b64encode(''.join(buf).encode('utf-16-be')).decode().replace('/', ',').rstrip('=')
+                res.append(f'&{b64}-')
+                buf = []
+            res.append('&-')
+        else:
+            buf.append(ch)
+    if buf:
+        b64 = base64.b64encode(''.join(buf).encode('utf-16-be')).decode().replace('/', ',').rstrip('=')
+        res.append(f'&{b64}-')
+    return ''.join(res)
+
+
+def load_folders(m):
+    import re
+    _, folder_list = m.list()
+    parsed = []
+    for f in folder_list:
+        decoded = f.decode("utf-8", errors="replace") if isinstance(f, bytes) else f
+        match = re.search(r'"([^"]+)"\s*$', decoded)
+        if match:
+            name = match.group(1)
+        else:
+            match = re.search(r'[/"]\s+(\S+)\s*$', decoded)
+            name = match.group(1).strip('"') if match else decoded.strip().split()[-1].strip('"')
+        if name:
+            try:
+                parsed.append(decode_imap_utf7(name))
+            except Exception:
+                parsed.append(name)
+    return sorted(set(p for p in parsed if p))
 
 
 def decode_str(raw):
-    """Decode email header string."""
     if not raw:
         return ""
     parts = decode_header(raw)
@@ -74,7 +110,6 @@ def decode_str(raw):
 
 
 def get_body(msg, max_chars=500):
-    """Extract plain-text body."""
     if msg.is_multipart():
         for part in msg.walk():
             ct = part.get_content_type()
@@ -94,8 +129,7 @@ def get_body(msg, max_chars=500):
     return ""
 
 
-def build_imap_search(date_from, date_to, filter_from, filter_to, filter_subject):
-    """Build IMAP SEARCH criteria string."""
+def build_search(date_from, date_to, filter_from, filter_to, filter_subject):
     criteria = []
     if date_from:
         criteria.append(f'SINCE "{date_from.strftime("%d-%b-%Y")}"')
@@ -115,11 +149,9 @@ def to_excel(df):
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         df.to_excel(writer, index=False, sheet_name="Письма")
         ws = writer.sheets["Письма"]
-        # Auto column width
         for col in ws.columns:
             max_len = max((len(str(c.value or "")) for c in col), default=10)
             ws.column_dimensions[col[0].column_letter].width = min(max_len + 4, 60)
-        # Header style
         from openpyxl.styles import Font, PatternFill, Alignment
         header_fill = PatternFill("solid", start_color="1F3864")
         for cell in ws[1]:
@@ -129,89 +161,149 @@ def to_excel(df):
     return buf.getvalue()
 
 
-# ── Main action ─────────────────────────────────────────────────────────────
-if st.button("🚀 Загрузить письма", type="primary", use_container_width=True):
-    if not imap_host or not username or not password:
-        st.error("Заполните сервер, логин и пароль.")
-        st.stop()
+# ── Sidebar: credentials ─────────────────────────────────────────────────────
+with st.sidebar:
+    st.header("🔌 Подключение")
+    preset_name = st.selectbox("Сервис", list(PRESETS.keys()))
+    preset = PRESETS[preset_name]
 
-    with st.spinner("Подключаемся к серверу..."):
+    imap_host = st.text_input("IMAP сервер", value=preset["host"])
+    imap_port = st.number_input("Порт", value=preset["port"], step=1)
+    use_ssl   = st.checkbox("SSL", value=preset["ssl"])
+    username  = st.text_input("Email / логин")
+    password  = st.text_input("Пароль", type="password")
+
+    login_btn = st.button("🔑 Войти", type="primary", use_container_width=True)
+
+    if login_btn:
+        if not imap_host or not username or not password:
+            st.error("Заполните все поля.")
+        else:
+            with st.spinner("Подключаемся..."):
+                try:
+                    m = connect(imap_host, int(imap_port), use_ssl, username, password)
+                    st.session_state["folders"] = load_folders(m)
+                    st.session_state["logged_in"] = True
+                    st.session_state["conn_params"] = {
+                        "host": imap_host, "port": int(imap_port),
+                        "ssl": use_ssl, "user": username, "pwd": password,
+                    }
+                    m.logout()
+                    st.rerun()
+                except Exception as e:
+                    st.session_state["logged_in"] = False
+                    st.error(f"Ошибка: {e}")
+
+    if st.session_state.get("logged_in"):
+        if st.button("🚪 Выйти", use_container_width=True):
+            for k in ["logged_in", "folders", "conn_params"]:
+                st.session_state.pop(k, None)
+            st.rerun()
+
+
+# ── Main area: filters + export ──────────────────────────────────────────────
+if not st.session_state.get("logged_in"):
+    st.info("Введите данные для подключения в боковой панели и нажмите **Войти**.")
+    st.stop()
+
+folders = st.session_state["folders"]
+
+st.subheader("📂 Папка и фильтры")
+
+col1, col2 = st.columns([2, 3])
+
+with col1:
+    all_folders = st.checkbox("🔍 Все папки", value=False)
+    folder = st.selectbox("Папка", folders,
+                          index=folders.index("INBOX") if "INBOX" in folders else 0,
+                          disabled=all_folders)
+    max_emails = st.number_input("Максимум писем", min_value=1, max_value=5000, value=200)
+
+with col2:
+    date_col1, date_col2 = st.columns(2)
+    date_from = date_col1.date_input("Дата с",  value=None)
+    date_to   = date_col2.date_input("Дата по", value=None)
+    filter_from    = st.text_input("От кого (содержит)", placeholder="boss@company.com")
+    filter_to      = st.text_input("Кому (содержит)",    placeholder="me@company.com")
+    filter_subject = st.text_input("Тема (содержит)",    placeholder="отчёт")
+
+st.subheader("📋 Поля для экспорта")
+ec1, ec2, ec3, ec4, ec5, ec6 = st.columns(6)
+col_date    = ec1.checkbox("Дата",        value=True)
+col_from    = ec2.checkbox("От кого",     value=True)
+col_to      = ec3.checkbox("Кому",        value=True)
+col_cc      = ec4.checkbox("Копия (CC)",  value=False)
+col_subject = ec5.checkbox("Тема",        value=True)
+col_body    = ec6.checkbox("Текст (500 симв.)", value=False)
+
+st.divider()
+
+if st.button("🚀 Загрузить письма", type="primary", use_container_width=True):
+    p = st.session_state["conn_params"]
+    with st.spinner("Подключаемся..."):
         try:
-            if use_ssl:
-                mail = imaplib.IMAP4_SSL(imap_host, imap_port)
-            else:
-                mail = imaplib.IMAP4(imap_host, imap_port)
-            mail.login(username, password)
+            mail = connect(p["host"], p["port"], p["ssl"], p["user"], p["pwd"])
         except Exception as e:
             st.error(f"Ошибка подключения: {e}")
             st.stop()
 
-    with st.spinner("Ищем письма..."):
+    criteria = build_search(date_from, date_to, filter_from, filter_to, filter_subject)
+    search_folders = folders if all_folders else [folder]
+    records = []
+    total_found = 0
+    progress = st.progress(0, text="Ищем…")
+
+    for fi, f_name in enumerate(search_folders):
         try:
-            mail.select(f'"{folder}"')
-            criteria = build_imap_search(date_from, date_to, filter_from, filter_to, filter_subject)
+            encoded_folder = encode_imap_utf7(f_name)
+            rv, _ = mail.select(f'"{encoded_folder}"', readonly=True)
+            if rv != "OK":
+                continue
             try:
                 status, data = mail.search("UTF-8", criteria.encode("utf-8"))
             except Exception:
-                # fallback: some servers don't support CHARSET UTF-8
                 status, data = mail.search(None, criteria.encode("utf-8"))
             if status != "OK":
-                st.error("Не удалось выполнить поиск.")
-                st.stop()
-        except Exception as e:
-            st.error(f"Ошибка поиска: {e}")
-            st.stop()
-
-    ids = data[0].split()
-    total_found = len(ids)
-
-    if total_found == 0:
-        st.warning("Письма по заданным фильтрам не найдены.")
-        mail.logout()
-        st.stop()
-
-    # newest first, limit
-    ids = ids[::-1][:max_emails]
-
-    records = []
-    progress = st.progress(0, text="Загружаем письма…")
-
-    for i, msg_id in enumerate(ids):
-        try:
-            fetch_parts = "(RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT)])"
-            if col_body:
-                fetch_parts = "(RFC822.SIZE RFC822)"
-            _, msg_data = mail.fetch(msg_id, fetch_parts)
-            if not msg_data or not msg_data[0]:
                 continue
-
-            raw = msg_data[0][1]
-            msg = email.message_from_bytes(raw)
-
-            row = {}
-            if col_date:
+            ids = data[0].split()
+            if not ids:
+                continue
+            total_found += len(ids)
+            ids = ids[::-1][:max(1, max_emails - len(records))]
+            for msg_id in ids:
+                if len(records) >= max_emails:
+                    break
                 try:
-                    row["Дата"] = parsedate_to_datetime(msg.get("Date", "")).strftime("%Y-%m-%d %H:%M")
+                    fetch_parts = "(RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT)])"
+                    if col_body:
+                        fetch_parts = "(RFC822.SIZE RFC822)"
+                    _, msg_data = mail.fetch(msg_id, fetch_parts)
+                    if not msg_data or not msg_data[0]:
+                        continue
+                    msg = email.message_from_bytes(msg_data[0][1])
+                    row = {}
+                    if all_folders: row["Папка"] = f_name
+                    if col_date:
+                        try:
+                            row["Дата"] = parsedate_to_datetime(msg.get("Date", "")).strftime("%Y-%m-%d %H:%M")
+                        except Exception:
+                            row["Дата"] = msg.get("Date", "")
+                    if col_from:    row["От кого"] = decode_str(msg.get("From", ""))
+                    if col_to:      row["Кому"]    = decode_str(msg.get("To", ""))
+                    if col_cc:      row["Копия"]   = decode_str(msg.get("Cc", ""))
+                    if col_subject: row["Тема"]    = decode_str(msg.get("Subject", ""))
+                    if col_body:    row["Текст"]   = get_body(msg)
+                    records.append(row)
                 except Exception:
-                    row["Дата"] = msg.get("Date", "")
-            if col_from:
-                row["От кого"] = decode_str(msg.get("From", ""))
-            if col_to:
-                row["Кому"] = decode_str(msg.get("To", ""))
-            if col_cc:
-                row["Копия"] = decode_str(msg.get("Cc", ""))
-            if col_subject:
-                row["Тема"] = decode_str(msg.get("Subject", ""))
-            if col_body:
-                row["Текст"] = get_body(msg)
-            if col_size:
-                row["Размер"] = int(msg_data[0][0].decode().split()[-1].rstrip(")"))
-
-            records.append(row)
+                    continue
         except Exception:
             continue
-
-        progress.progress((i + 1) / len(ids), text=f"Загружено {i+1} из {len(ids)}…")
+        if all_folders:
+            progress.progress((fi + 1) / len(search_folders),
+                              text=f"Папка {fi+1}/{len(search_folders)}: {f_name} — найдено {len(records)}")
+        else:
+            progress.progress(min(len(records) / max_emails, 1.0),
+                              text=f"Загружено {len(records)}…")
 
     mail.logout()
     progress.empty()
@@ -221,17 +313,14 @@ if st.button("🚀 Загрузить письма", type="primary", use_contain
         st.stop()
 
     df = pd.DataFrame(records)
-
     st.success(f"✅ Найдено всего: **{total_found}**, загружено: **{len(df)}**")
     st.dataframe(df, use_container_width=True, height=400)
 
     excel_bytes = to_excel(df)
-    filename = f"emails_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-
     st.download_button(
         label="⬇️ Скачать Excel",
         data=excel_bytes,
-        file_name=filename,
+        file_name=f"emails_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
         use_container_width=True,
